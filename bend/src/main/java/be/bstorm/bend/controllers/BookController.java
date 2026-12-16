@@ -19,7 +19,6 @@ public class BookController {
 
     @GetMapping
     public ResponseEntity<List<Book>> findAll() {
-        System.out.println("V2");
         return ResponseEntity.ok(bookRepository.findAll());
     }
 }
