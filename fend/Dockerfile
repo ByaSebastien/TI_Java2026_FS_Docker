@@ -1,19 +1,17 @@
-FROM node:18 AS build
-
+# ---------- Build ----------
+FROM node:22-alpine AS build
 WORKDIR /app
 
-COPY ./package*.json ./
-
-RUN npm install
+COPY package*.json ./
+RUN npm ci
 
 COPY . .
+RUN npm run build
 
-RUN npm run build --prod
+# ---------- Runtime ----------
+FROM nginx:stable-alpine
 
-FROM nginx:alpine
-
+COPY nginx/nginx.conf /etc/nginx/nginx.conf
 COPY --from=build /app/dist/fend/browser /usr/share/nginx/html
 
-COPY ./nginx/nginx.conf /etc/nginx/nginx.conf
-
-EXPOSE 4200
+EXPOSE 80

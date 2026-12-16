@@ -1,0 +1,62 @@
+# Déployé dans /opt/apps/demo-books/docker-compose.yml par GitHub Actions.
+# Variables lues dans /opt/apps/demo-books/.env (généré par le workflow).
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  api:
+    image: ${IMAGE_PREFIX}/api:${IMAGE_TAG}
+    restart: unless-stopped
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend        # pour parler à la DB
+      - proxy          # pour être joint par Traefik
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.demo-books-api.rule=Host(`${APP_DOMAIN}`) && PathPrefix(`/api`)
+      - traefik.http.routers.demo-books-api.entrypoints=websecure
+      - traefik.http.routers.demo-books-api.middlewares=demo-books-api-strip
+      - traefik.http.middlewares.demo-books-api-strip.stripprefix.prefixes=/api
+      - traefik.http.services.demo-books-api.loadbalancer.server.port=8080
+
+  front:
+    image: ${IMAGE_PREFIX}/front:${IMAGE_TAG}
+    restart: unless-stopped
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.demo-books-front.rule=Host(`${APP_DOMAIN}`)
+      - traefik.http.routers.demo-books-front.entrypoints=websecure
+      - traefik.http.services.demo-books-front.loadbalancer.server.port=80
+
+networks:
+  backend: {}          # privé à cette appli
+  proxy:
+    external: true     # créé à l'étape 4, partagé avec Traefik
+
+volumes:
+  postgres-data:

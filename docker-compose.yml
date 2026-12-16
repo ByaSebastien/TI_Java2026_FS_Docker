@@ -1,47 +1,58 @@
 services:
+  traefik:
+    image: traefik:v3.6
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --api.insecure=true            # dashboard sur :8081, OK en local uniquement !
+    ports:
+      - "80:80"
+      - "8081:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
   db:
-    image: postgres:latest
+    image: postgres:17-alpine
     environment:
-      - POSTGRES_DB=demo-docker
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     ports:
-      - 5432:5432
-    restart: unless-stopped
+      - "127.0.0.1:5432:5432"          # accessible depuis TON PC (DBeaver…), pas du réseau
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres -d demo-docker" ]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 15s
 
   api:
-    build:
-      context: ./bend
-      dockerfile: Dockerfile
-    ports:
-      - 8080:8080
-    restart: unless-stopped
+    build: ./bend
     environment:
-      - SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/demo-docker
-      - SPRING_DATASOURCE_USERNAME=postgres
-      - SPRING_DATASOURCE_PASSWORD=postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
     depends_on:
       db:
         condition: service_healthy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.api.rule=Host(`localhost`) && PathPrefix(`/api`)
+      - traefik.http.routers.api.entrypoints=web
+      - traefik.http.routers.api.middlewares=api-strip
+      - traefik.http.middlewares.api-strip.stripprefix.prefixes=/api
+      - traefik.http.services.api.loadbalancer.server.port=8080
 
   front:
-    build:
-      context: ./fend
-      dockerfile: Dockerfile
-    ports:
-      - 4200:4200
-    restart: unless-stopped
-    depends_on:
-      api:
-        condition: service_started
+    build: ./fend
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.front.rule=Host(`localhost`)
+      - traefik.http.routers.front.entrypoints=web
+      - traefik.http.services.front.loadbalancer.server.port=80
 
 volumes:
   postgres-data:

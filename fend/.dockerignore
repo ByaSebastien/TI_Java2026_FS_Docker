@@ -6,3 +6,5 @@
 /docs
 .gitignore
 *.zip
+/dist
+/.angular
