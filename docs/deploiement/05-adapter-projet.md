@@ -1,33 +1,65 @@
 # Étape 5 — Adapter le projet pour la prod
 
-**Objectif** : des images propres et sûres, un routage confié à Traefik, et deux fichiers compose :
+**Objectif** : rendre le projet déployable proprement. Ça veut dire des images Docker légères et
+sûres, un routage confié à Traefik, des secrets sortis du code, et deux fichiers compose :
 
 | Fichier | Usage | Images |
 |---|---|---|
 | `docker-compose.yml` | **local** (ton PC, les stagiaires) | construites localement (`build:`) |
 | `docker-compose.prod.yml` | **VPS**, copié par GitHub Actions | téléchargées depuis GHCR (`image:`) |
 
-> ✅ Cette étape se fait **sans VPS** : tout se teste en local avec Docker Desktop.
+> ✅ Cette étape se fait **sans VPS** : tout se construit et se teste en local avec Docker Desktop.
+> On ne déploie que ce qu'on a vu fonctionner sur sa machine.
 
-Ce qui change et pourquoi :
+### Vue d'ensemble des changements
 
 | # | Changement | Pourquoi |
 |---|---|---|
-| 1 | Nginx ne fait plus que servir les fichiers Angular | Le routage `/api` passe à Traefik (un seul proxy) |
-| 2 | Plus aucun `ports:` sauf Traefik | Docker contourne le pare-feu : la DB serait sur Internet |
-| 3 | Identifiants dans un `.env` | Pas de secrets dans le repo |
-| 4 | `ddl-auto: update` | `create` **vide la base** à chaque redémarrage/déploiement |
-| 5 | `postgres:17-alpine` au lieu de `latest` | Une montée de version majeure non voulue peut casser le volume |
-| 6 | Node 22, `npm ci` | Node 18 est en fin de vie ; `npm ci` = install reproductible |
+| 1 | Nginx ne fait plus que servir les fichiers Angular | Le routage `/api` est confié à Traefik : un seul proxy, une seule source de vérité |
+| 2 | Plus aucun `ports:` sauf Traefik | Docker publie ses ports **en contournant le pare-feu** : une DB publiée serait joignable depuis Internet |
+| 3 | Identifiants dans un `.env` | Aucun secret dans le repo |
+| 4 | `ddl-auto: update` | `create` **vide la base** à chaque démarrage, donc à chaque déploiement |
+| 5 | `postgres:17-alpine` au lieu de `latest` | On choisit quand on change de version majeure ; le volume de données reste compatible |
+| 6 | Node 22, `npm ci` | Version de Node maintenue ; `npm ci` = installation reproductible |
 | 7 | JRE + utilisateur non-root | Image plus légère, conteneur moins dangereux s'il est compromis |
 | 8 | `forward-headers-strategy` | Spring sait qu'il est derrière un proxy HTTPS |
 | 9 | Suppression de `@CrossOrigin("*")` | Front et API sur la même origine → CORS inutile |
+
+L'architecture visée, identique en local et en prod :
+
+```
+                 navigateur
+                     │
+                     ▼
+              ┌─────────────┐
+              │   Traefik   │  seul conteneur exposé
+              └──────┬──────┘
+        /api/...     │      tout le reste
+     (retire /api)   │
+        ┌────────────┴────────────┐
+        ▼                         ▼
+ ┌─────────────┐           ┌─────────────┐
+ │ api (Spring)│           │ front (Nginx│
+ │    :8080    │           │  + Angular) │
+ └──────┬──────┘           └─────────────┘
+        ▼
+ ┌─────────────┐
+ │ db Postgres │  jamais exposée
+ └─────────────┘
+```
 
 ---
 
 ## 5.1 Backend
 
 ### `bend/Dockerfile`
+
+**Objectif** : produire une image qui contient uniquement ce qu'il faut pour **exécuter** l'API.
+
+**Pourquoi un build multi-stage ?** Pour compiler, il faut Maven et un JDK complet (plusieurs
+centaines de Mo). Pour exécuter, un simple JRE suffit. Le multi-stage utilise une première image
+(`build`) pour compiler, puis repart d'une image vierge et n'y copie **que le `.jar`**. Tout l'outillage
+de compilation reste dans l'étape de build et n'arrive jamais sur le serveur.
 
 ```dockerfile
 # ---------- Build ----------
@@ -57,7 +89,43 @@ EXPOSE 8080
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]
 ```
 
+| Élément | Rôle |
+|---|---|
+| `FROM maven:3.9-eclipse-temurin-17 AS build` | Image de compilation (Maven + JDK 17), nommée `build` pour pouvoir y faire référence plus bas |
+| `COPY pom.xml` puis `dependency:go-offline` | Télécharge toutes les dépendances **avant** de copier le code (voir ci-dessous) |
+| `-B` | Mode *batch* : pas d'interaction, logs sans couleurs, adapté à un build automatisé |
+| `COPY src` puis `clean package -DskipTests` | Compile et produit le `.jar`. Les tests ne tournent pas ici : l'image doit se construire sans base de données disponible |
+| `FROM eclipse-temurin:17-jre-alpine` | Deuxième étape, image finale : un **JRE** (pas de compilateur) sur **Alpine** (distribution Linux de quelques Mo) |
+| `addgroup -S` / `adduser -S` | Crée un groupe et un utilisateur **système** `spring`, sans mot de passe ni shell de connexion |
+| `COPY --from=build ...` | Récupère uniquement le `.jar` produit à l'étape `build` |
+| `USER spring` | Tout ce qui suit, y compris l'application, tourne sous `spring` et non sous `root` |
+| `EXPOSE 8080` | Documente le port écouté (n'ouvre rien vers l'extérieur) |
+| `-XX:MaxRAMPercentage=75` | La JVM prend au maximum 75 % de la mémoire **allouée au conteneur** pour son tas |
+
+> 💡 **À retenir : l'ordre des `COPY` fait la vitesse des builds.** Docker construit l'image couche
+> par couche et réutilise une couche tant que ce qui la précède n'a pas changé. Le `pom.xml` change
+> rarement, le code change à chaque commit. En copiant d'abord le `pom.xml` et en téléchargeant les
+> dépendances, cette couche lourde reste en cache : un changement de code ne relance que la
+> compilation. C'est ce qui rend les builds de la CI (étape 6) rapides.
+
+> 🎓 **Pour les stagiaires : pourquoi non-root ?** Par défaut, un conteneur tourne en `root`. Si
+> quelqu'un exploite une faille de l'application, il obtient les droits de l'utilisateur qui la fait
+> tourner. Avec `spring`, il ne peut ni installer de paquets ni modifier le système de fichiers de
+> l'image : on limite les dégâts possibles.
+
+**Pourquoi `MaxRAMPercentage` ?** La JVM dimensionne sa mémoire en fonction de ce qu'elle voit. En
+conteneur, on veut qu'elle se base sur la mémoire du conteneur, et qu'elle laisse de la marge (25 %)
+pour ce qui n'est pas le tas : threads, métaspace, buffers réseau. Sur un petit VPS, ça évite que la
+JVM réclame plus que ce dont dispose la machine.
+
 ### `bend/.dockerignore` (nouveau)
+
+**Objectif** : choisir ce qui est envoyé à Docker au moment du build.
+
+**Pourquoi ?** `docker build ./bend` envoie tout le dossier au moteur Docker (le *contexte de build*).
+Sans `.dockerignore`, on enverrait aussi `target/` (anciens builds, parfois lourds) et les fichiers de
+l'IDE. Le build serait plus lent, et un `COPY` pourrait embarquer des fichiers qui n'ont rien à faire
+dans l'image.
 
 ```
 target/
@@ -67,7 +135,17 @@ target/
 HELP.md
 ```
 
+| Ligne | Ce qu'on exclut |
+|---|---|
+| `target/` | Les sorties de compilation locales : l'image recompile tout elle-même |
+| `.idea/`, `*.iml` | La configuration d'IntelliJ |
+| `.vscode/` | La configuration de VS Code |
+| `HELP.md` | Le fichier d'aide généré par Spring Initializr |
+
 ### `bend/src/main/resources/application.yml`
+
+**Objectif** : une configuration qui lit tout ce qui dépend de l'environnement dans des variables,
+conserve les données entre deux démarrages et fonctionne derrière un proxy.
 
 ```yaml
 spring:
@@ -78,27 +156,93 @@ spring:
     driver-class-name: org.postgresql.Driver
   jpa:
     hibernate:
-      ddl-auto: update          # était "create" : la base était vidée à chaque démarrage
+      ddl-auto: update
     show-sql: false
     properties:
       hibernate:
         format_sql: true
 server:
   port: 8080
-  forward-headers-strategy: framework   # lit X-Forwarded-Proto/For envoyés par Traefik
+  forward-headers-strategy: framework
 ```
 
-> Ton `DataInitializer` vérifie déjà `bookRepository.count() == 0` : avec `update`, il n'insère
-> les livres qu'au tout premier démarrage. 👍
->
-> 💡 Plus pro encore (pour plus tard) : **Flyway** avec des scripts SQL versionnés et
-> `ddl-auto: validate`. C'est un excellent sujet de démo à part entière.
+| Élément | Rôle |
+|---|---|
+| `${SPRING_DATASOURCE_...}` | URL, utilisateur et mot de passe viennent des variables d'environnement fournies par le compose. Le même `.jar` tourne en local et en prod, seules les variables changent |
+| `ddl-auto: update` | Hibernate crée les tables si elles n'existent pas et ajoute ce qui manque, **sans jamais supprimer de données** |
+| `show-sql: false` | Pas de requêtes SQL dans les logs de prod (bruit inutile) |
+| `forward-headers-strategy: framework` | Spring lit les en-têtes `X-Forwarded-Proto` / `X-Forwarded-For` envoyés par Traefik |
+
+**`create` ou `update` ?** Avec `create`, Hibernate **supprime et recrée** toutes les tables à chaque
+démarrage de l'application. En développement, c'est pratique pour repartir de zéro. En prod, chaque
+déploiement redémarre l'API : toutes les données saisies disparaîtraient. `update` garde les tables et
+leur contenu.
+
+Le `DataInitializer` du projet s'articule parfaitement avec ce choix :
+
+```java
+if(bookRepository.count() == 0) {
+```
+
+Il n'insère les 3 livres de démo que si la table est vide, c'est-à-dire **au tout premier démarrage**.
+Aux démarrages suivants, la table contient déjà des livres : il ne fait rien.
+
+**Pourquoi `forward-headers-strategy` ?** En prod, le navigateur parle en HTTPS à Traefik, et Traefik
+parle en HTTP simple à l'API. Sans cette option, Spring croit recevoir une requête HTTP et générerait
+des URLs (redirections, liens) en `http://`. Traefik indique le protocole et l'IP d'origine dans les
+en-têtes `X-Forwarded-*` ; avec cette option, Spring les utilise.
+
+> 💡 **Pour aller plus loin** : l'approche la plus rigoureuse est **Flyway**, avec des scripts SQL
+> versionnés et `ddl-auto: validate` (Hibernate vérifie le schéma mais ne le modifie plus). C'est un
+> excellent sujet de démo à part entière.
 
 ### `BookController.java`
 
-Supprime l'annotation `@CrossOrigin("*")` et son import.
+**Objectif** : retirer l'annotation `@CrossOrigin("*")` et son import
+(`org.springframework.web.bind.annotation.CrossOrigin`).
+
+Le contrôleur devient :
+
+```java
+package be.bstorm.bend.controllers;
+
+import be.bstorm.bend.entities.Book;
+import be.bstorm.bend.repositories.BookRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+
+@RestController
+@RequiredArgsConstructor
+@RequestMapping("/book")
+public class BookController {
+
+    private final BookRepository bookRepository;
+
+    @GetMapping
+    public ResponseEntity<List<Book>> findAll() {
+        System.out.println("V2");
+        return ResponseEntity.ok(bookRepository.findAll());
+    }
+}
+```
+
+**Pourquoi ?** CORS est une protection du navigateur : il bloque les appels d'une page vers une
+**autre origine** (autre domaine, port ou protocole), sauf si le serveur l'autorise. Ici, le front est
+servi sur `https://<domaine>/` et appelle l'API sur `https://<domaine>/api/...` (le service Angular
+appelle `'/api/book'`, une URL relative). C'est la **même origine** : CORS ne s'applique pas.
+`@CrossOrigin("*")` autoriserait n'importe quel site à appeler l'API depuis le navigateur de tes
+visiteurs ; on ne garde pas une ouverture dont on n'a pas besoin.
 
 ### Tester le build backend
+
+**Objectif** : vérifier que l'image se construit et que l'application ne tourne pas en `root`.
+
+Dans PowerShell sur ton PC, à la racine du projet :
 
 ```powershell
 docker build -t demo-api-test ./bend
@@ -108,13 +252,30 @@ docker build -t demo-api-test ./bend
 docker run --rm --entrypoint whoami demo-api-test
 ```
 
-Attendu : le build se termine sans erreur et `whoami` affiche **`spring`** (pas `root`).
+| Élément | Rôle |
+|---|---|
+| `-t demo-api-test` | Donne un nom (*tag*) à l'image de test |
+| `./bend` | Le contexte de build : le dossier qui contient le `Dockerfile` |
+| `--rm` | Supprime le conteneur dès qu'il s'arrête |
+| `--entrypoint whoami` | Remplace le lancement de Java par la commande `whoami`, qui affiche l'utilisateur courant |
+
+**Résultat attendu** : le build se termine sans erreur et `whoami` affiche **`spring`**.
+
+> Relance le build une deuxième fois sans rien modifier : il se termine en quelques secondes, toutes
+> les étapes affichent `CACHED`. C'est le cache de couches en action.
 
 ---
 
 ## 5.2 Frontend
 
 ### `fend/nginx/nginx.conf`
+
+**Objectif** : Nginx ne fait plus qu'une chose, servir les fichiers statiques d'Angular, et il le fait
+bien (routing Angular, compression, cache).
+
+**Pourquoi ?** Le routage `/api` vers Spring est confié à Traefik, qui est déjà devant toutes les
+applis du VPS. Garder un deuxième proxy dans Nginx ferait deux endroits à maintenir pour la même
+règle. Chaque composant a désormais un seul rôle.
 
 ```nginx
 events {}
@@ -151,9 +312,34 @@ http {
 }
 ```
 
-Le bloc `location /api/` a disparu : c'est Traefik qui s'en charge maintenant.
+| Élément | Rôle |
+|---|---|
+| `include mime.types` | Envoie le bon `Content-Type` (le navigateur sait que `.js` est du JavaScript) |
+| `sendfile on` | Le noyau envoie les fichiers directement, sans copie intermédiaire : plus efficace |
+| `server_tokens off` | N'affiche pas la version de Nginx dans les en-têtes et les pages d'erreur |
+| `gzip on` + `gzip_types` | Compresse le texte (CSS, JS, JSON, SVG) : souvent 3 à 5 fois moins de données à transférer |
+| `listen 80` | Port interne au conteneur ; c'est Traefik qui viendra le chercher |
+| `try_files $uri $uri/ /index.html` | Sert le fichier demandé s'il existe, sinon renvoie `index.html` |
+| `location = /index.html` + `no-cache` | Le navigateur revalide `index.html` à chaque visite |
+| `location ~* \.(js|css|...)$` + `immutable` | Les fichiers statiques sont gardés en cache un an sans revalidation |
+
+**Pourquoi `try_files` ?** Angular est une *Single Page Application* : il n'existe qu'un seul fichier
+HTML, et c'est Angular qui gère les URLs dans le navigateur. Si l'utilisateur recharge la page sur
+`/books/3`, Nginx ne trouve aucun fichier de ce nom ; il renvoie alors `index.html`, Angular démarre et
+affiche la bonne page.
+
+> 💡 **À retenir : la stratégie de cache.** Au build, Angular ajoute une empreinte au nom des fichiers
+> (`main-5XK2J3QF.js`). Si le contenu change, le nom change. On peut donc mettre ces fichiers en cache
+> pour un an : une nouvelle version aura de toute façon un nouveau nom. Seul `index.html` garde
+> toujours le même nom et c'est lui qui référence les fichiers hashés : en `no-cache`, le navigateur le
+> revérifie à chaque visite et découvre immédiatement les nouveaux noms après un déploiement.
 
 ### `fend/Dockerfile`
+
+**Objectif** : compiler Angular avec Node, puis ne livrer que les fichiers produits, servis par Nginx.
+
+Même principe multi-stage que pour le backend : Node et `node_modules` (des centaines de Mo) restent
+dans l'étape de build, l'image finale ne contient que Nginx et quelques fichiers statiques.
 
 ```dockerfile
 # ---------- Build ----------
@@ -175,19 +361,56 @@ COPY --from=build /app/dist/fend/browser /usr/share/nginx/html
 EXPOSE 80
 ```
 
-> Node 22 et pas 24 : Angular 19 supporte Node 18.19+, 20 et 22, pas encore 24.
+| Élément | Rôle |
+|---|---|
+| `node:22-alpine` | Node 22 sur Alpine. Angular 19 supporte Node 18.19+, 20 et 22 : on prend la plus récente supportée |
+| `COPY package*.json` puis `npm ci` | Même logique de cache que pour Maven : les dépendances ne sont réinstallées que si `package.json` ou `package-lock.json` change |
+| `npm ci` | Installe **exactement** les versions du `package-lock.json`, sans le modifier, en partant d'un `node_modules` vide |
+| `COPY . .` puis `npm run build` | Copie le code et lance `ng build` |
+| `nginx:stable-alpine` | Image finale : Nginx sur Alpine |
+| `COPY nginx/nginx.conf ...` | Remplace la configuration par défaut de Nginx par la nôtre |
+| `COPY --from=build /app/dist/fend/browser ...` | Récupère les fichiers compilés (`outputPath: dist/fend` dans `angular.json`, sous-dossier `browser`) |
 
-### `fend/.dockerignore` — ajoute ces lignes
+> 🎓 **Pour les stagiaires : `npm ci` ou `npm install` ?** `npm install` peut résoudre des versions
+> plus récentes que celles du lock et réécrire `package-lock.json`. `npm ci` est fait pour les builds
+> automatisés : même lock = même `node_modules`, sur ton PC comme dans la CI.
+
+**`ng build` est déjà en production.** `npm run build` lance `ng build`, et dans `angular.json` la
+cible `build` a `defaultConfiguration: production`. Le code est donc minifié, optimisé et les noms de
+fichiers sont hashés sans option supplémentaire. L'ancienne option `--prod` n'existe plus depuis
+Angular 14.
+
+### `fend/.dockerignore`
+
+**Objectif** : ne pas envoyer au build les sorties de compilation locales. On ajoute à la fin du
+fichier existant les lignes `/dist` et `/.angular`. Le fichier complet :
 
 ```
+.git
+.editorconfig
+/.vscode/*
+/node_modules
+/e2e
+/docs
+.gitignore
+*.zip
 /dist
 /.angular
 ```
 
-> `ng build` est déjà en mode production (`defaultConfiguration: production` dans `angular.json`) :
-> l'ancien `--prod` était inutile (et obsolète depuis Angular 14).
+| Ligne ajoutée | Ce qu'on exclut |
+|---|---|
+| `/dist` | Un éventuel build local : l'image produit le sien |
+| `/.angular` | Le cache de compilation d'Angular sur ton PC |
+
+`/node_modules` était déjà exclu : c'est important, car `npm ci` doit construire ses propres
+dépendances, pour Linux, dans l'image.
 
 ### Tester le build frontend
+
+**Objectif** : vérifier que l'image se construit et que la configuration Nginx est valide.
+
+Dans PowerShell sur ton PC :
 
 ```powershell
 docker build -t demo-front-test ./fend
@@ -197,15 +420,31 @@ docker build -t demo-front-test ./fend
 docker run --rm demo-front-test nginx -t
 ```
 
-Attendu : `syntax is ok` / `test is successful`. Les lignes `10-listen-on-ipv6-by-default.sh`
-au-dessus viennent du script de démarrage de l'image et concernent `default.conf`, que notre
-`nginx.conf` n'utilise pas : à ignorer.
+`nginx -t` lit la configuration et la vérifie sans démarrer le serveur.
+
+**Résultat attendu** : `syntax is ok` et `test is successful`. Les lignes
+`10-listen-on-ipv6-by-default.sh` affichées au-dessus viennent du script de démarrage de l'image
+officielle ; elles concernent son fichier `default.conf`, que notre `nginx.conf` n'utilise pas.
 
 ---
 
-## 5.3 `.env.example` (à la racine, **versionné**)
+## 5.3 `.env`, `.env.example` et `.gitignore`
 
-Sert de modèle ; le vrai `.env` n'est **jamais** commité.
+**Objectif** : sortir les identifiants du code, tout en documentant les variables nécessaires.
+
+**Pourquoi ?** Tout ce qui est commité reste dans l'historique Git, même si on le supprime plus tard.
+Les mots de passe ne doivent donc **jamais** entrer dans le repo. Docker Compose lit automatiquement
+un fichier `.env` placé à côté du compose et remplace les `${VARIABLE}` par leur valeur.
+
+On utilise trois fichiers :
+
+| Fichier | Versionné ? | Rôle |
+|---|---|---|
+| `.env.example` | ✅ oui | Modèle : liste les variables attendues, avec des valeurs factices |
+| `.env` | ❌ jamais | Les vraies valeurs, sur chaque machine |
+| `.gitignore` | ✅ oui | Dit à Git d'ignorer `.env` |
+
+`.env.example`, à la racine du projet :
 
 ```dotenv
 # Base de données
@@ -219,23 +458,35 @@ IMAGE_PREFIX=ghcr.io/byasebastien/ti_java2026_fs_docker
 IMAGE_TAG=latest
 ```
 
-Crée aussi un `.env` local (copie de `.env.example`) et ajoute à la racine un `.gitignore` :
+| Variable | Utilisée par |
+|---|---|
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Postgres (création de la base au premier démarrage) et l'API (connexion) |
+| `APP_DOMAIN` | Les règles Traefik de prod (`Host(...)`) |
+| `IMAGE_PREFIX`, `IMAGE_TAG` | Le compose de prod, pour savoir quelles images télécharger depuis GHCR |
+
+Crée ensuite ton `.env` local en copiant `.env.example` (les valeurs d'exemple conviennent pour le
+local), puis le `.gitignore` à la racine :
 
 ```
 .env
 ```
 
+> 💡 **À retenir** : un nouveau venu clone le repo, copie `.env.example` en `.env`, et sait
+> immédiatement quelles variables remplir. Sur le VPS, c'est GitHub Actions qui générera le `.env`
+> à partir des *secrets* du repo (étape 6).
+
 ---
 
-## 5.4 `docker-compose.yml` — local, avec Traefik aussi
+## 5.4 `docker-compose.yml` — local, avec Traefik
 
-On met un Traefik **local** (HTTP seulement) pour avoir **exactement le même routage** qu'en prod.
-Les stagiaires voient ainsi l'architecture réelle sur leur machine.
+**Objectif** : lancer toute l'appli sur ton PC avec **exactement le même routage** qu'en prod.
 
-> **« Je dois remettre Traefik ? Il est déjà sur le VPS ! »** — Ce fichier ne va **jamais** sur le
-> VPS. Sur le serveur, `docker-compose.prod.yml` n'a pas de Traefik : il se branche sur celui de
-> `/opt/infra` via le réseau `proxy`. Mais sur ton PC il n'y a pas de Traefik, et Nginx ne route plus
-> `/api` : sans Traefik local, la page s'afficherait mais la liste des livres resterait vide.
+**Pourquoi un Traefik local ?** Nginx ne route plus `/api` : c'est le rôle de Traefik. Sur le VPS,
+Traefik tourne déjà dans `/opt/infra` (étape [04](04-infra-traefik-portainer.md)) et
+`docker-compose.prod.yml` s'y branche via le réseau `proxy`. Ce fichier-ci, lui, ne va **jamais** sur
+le VPS : il sert uniquement en local, où aucun Traefik n'existe. On en embarque donc un, en HTTP
+simple. Bonus pédagogique : les stagiaires voient l'architecture réelle tourner sur leur machine, avec
+le dashboard Traefik en prime.
 
 ```yaml
 services:
@@ -298,67 +549,163 @@ volumes:
   postgres-data:
 ```
 
-> `$${POSTGRES_USER}` (double `$`) : le `$` est échappé pour que la variable soit lue **dans le
-> conteneur** au moment du healthcheck, et non par Compose.
+**Service `traefik`**
 
-### Tester en local
+| Élément | Rôle |
+|---|---|
+| `--providers.docker=true` | Traefik découvre les conteneurs en interrogeant Docker |
+| `--providers.docker.exposedbydefault=false` | Seuls les conteneurs avec `traefik.enable=true` sont exposés |
+| `--entrypoints.web.address=:80` | Un point d'entrée nommé `web`, en HTTP sur le port 80 |
+| `--api.insecure=true` | Dashboard sans authentification sur le port 8080 du conteneur : acceptable uniquement en local |
+| `"80:80"`, `"8081:8080"` | Publie l'appli sur `localhost:80` et le dashboard sur `localhost:8081` |
+| `docker.sock:ro` | Accès en lecture seule à Docker, pour lire les labels des autres conteneurs |
+
+**Service `db`**
+
+| Élément | Rôle |
+|---|---|
+| `postgres:17-alpine` | Version majeure fixée : une montée de version se décide, elle ne se subit pas |
+| `${POSTGRES_...}` | Valeurs lues dans `.env` |
+| `postgres-data:/var/lib/postgresql/data` | Volume nommé : les données survivent à la suppression du conteneur |
+| `"127.0.0.1:5432:5432"` | Port publié **sur la boucle locale uniquement** : DBeaver sur ton PC y accède, les autres machines du réseau non |
+| `healthcheck` + `pg_isready` | Docker teste toutes les 10 s si Postgres accepte les connexions |
+
+> `$${POSTGRES_USER}` (double `$`) : le `$` est échappé pour que la variable soit lue **dans le
+> conteneur** au moment du healthcheck, et non remplacée par Compose au lancement.
+
+**Service `api`**
+
+| Élément | Rôle |
+|---|---|
+| `build: ./bend` | Construit l'image à partir de `bend/Dockerfile` |
+| `jdbc:postgresql://db:5432/...` | `db` est le nom du service : Docker le résout en adresse IP sur le réseau du projet |
+| `depends_on` + `service_healthy` | L'API ne démarre que lorsque Postgres est **prêt**, pas seulement lancé |
+| `traefik.http.routers.api.rule` | Ce router capte les requêtes `localhost` dont le chemin commence par `/api` |
+| `...middlewares=api-strip` + `stripprefix.prefixes=/api` | Retire `/api` avant de transmettre : `/api/book` arrive à Spring sous la forme `/book` |
+| `loadbalancer.server.port=8080` | Le port du conteneur vers lequel Traefik envoie le trafic |
+
+**Service `front`** : un router qui capte tout le reste de `localhost` et l'envoie sur le port 80 de
+Nginx.
+
+> 💡 **À retenir : comment Traefik choisit le bon router.** Une requête vers `/api/book` correspond
+> aux deux règles : `Host(localhost)` et `Host(localhost) && PathPrefix(/api)`. Par défaut, Traefik
+> donne la priorité à la règle **la plus longue**, donc la plus précise. Les requêtes `/api/...` vont
+> à l'API, tout le reste au front, sans aucune configuration de priorité.
+
+> 🎓 **Pour les stagiaires : pourquoi `StripPrefix` ?** Le préfixe `/api` sert uniquement à aiguiller
+> la requête. Le contrôleur Spring est mappé sur `/book` et n'a pas à savoir qu'il est publié sous
+> `/api`. Le middleware retire le préfixe au passage : le backend reste indépendant de son URL publique.
+
+### Lancer et tester en local
+
+**Prérequis** : le port 80 de ton PC doit être libre (aucun autre serveur web, IIS par exemple, ne
+doit l'occuper), Docker Desktop doit être démarré, et le `.env` doit exister à la racine.
+
+Dans PowerShell sur ton PC, à la racine du projet, on part d'un environnement vierge :
 
 ```powershell
 docker compose down -v
 ```
 
+| Élément | Rôle |
+|---|---|
+| `down` | Arrête et supprime les conteneurs et le réseau du projet |
+| `-v` | Supprime aussi les **volumes** : la base repart de zéro |
+
+**Pourquoi repartir de zéro ?** Postgres ne lit `POSTGRES_DB`, `POSTGRES_USER` et `POSTGRES_PASSWORD`
+qu'à l'initialisation d'un volume **vide**. Le volume de l'ancienne configuration a été créé avec
+d'autres identifiants et une autre version de Postgres ; en le supprimant, la base est initialisée
+avec les valeurs du `.env` et la version 17.
+
+Puis on construit et on démarre tout :
+
 ```powershell
 docker compose up -d --build
 ```
 
-- `http://localhost` → l'appli Angular, avec la liste des livres
-- `http://localhost/api/book` → le JSON de l'API (Traefik a retiré `/api` → Spring reçoit `/book`)
-- `http://localhost:8081` → le dashboard Traefik local : montre-le aux stagiaires !
+| Élément | Rôle |
+|---|---|
+| `up` | Crée et démarre tous les services |
+| `-d` | En arrière-plan (*detached*) : le terminal reste libre |
+| `--build` | Reconstruit les images `api` et `front` pour qu'elles intègrent les dernières modifications |
 
-> `down -v` supprime l'ancien volume Postgres (créé avec `postgres:latest` et d'autres identifiants).
-> Le port 80 doit être libre sur ton PC (IIS, Skype ou un autre serveur web peuvent l'occuper).
+Ouvre ensuite ces trois adresses dans ton navigateur. Tape l'URL **complète avec `http://`** : les
+navigateurs récents essaient HTTPS par défaut, et en local on n'a que du HTTP.
 
-Vérifie avec `docker compose ps` : **4 services** (`traefik`, `db`, `api`, `front`), seul `traefik`
-publie `80` et `8081`, `db` publie `127.0.0.1:5432`, `api` et `front` n'ont **aucun** port publié.
+| URL | Ce que tu dois voir |
+|---|---|
+| `http://localhost` | L'appli Angular, avec la liste des 3 livres |
+| `http://localhost/api/book` | Le JSON de l'API : Traefik a retiré `/api`, Spring a reçu `/book` |
+| `http://localhost:8081` | Le dashboard Traefik local, avec les routers `api` et `front` : à montrer aux stagiaires ! |
 
-> ⚠️ **Firefox** peut transformer `localhost` en `https://localhost` (« aucun service sur le port
-> 443 »). Tape l'URL complète avec **`http://`**, ou teste dans Edge/Chrome.
+Puis vérifie l'état des conteneurs :
 
-### Tester la persistance (le test qui compte)
+```powershell
+docker compose ps
+```
 
-Avec `ddl-auto: create`, la base est vidée à chaque démarrage puis le `DataInitializer` remet les
-3 mêmes livres : **impossible de voir la différence** en regardant juste la liste. On ajoute donc un
-livre à la main :
+**Résultat attendu** : **4 services** (`traefik`, `db`, `api`, `front`) à l'état `Up`, `db` marqué
+`(healthy)`. Dans la colonne des ports :
+- `traefik` publie `80` et `8081` ;
+- `db` publie `127.0.0.1:5432` ;
+- `api` et `front` n'ont **aucun** port publié : on ne les joint qu'à travers Traefik.
+
+### Tester la persistance
+
+**Objectif** : prouver que les données survivent à un redémarrage complet, comme lors d'un
+déploiement.
+
+**Pourquoi un livre ajouté à la main ?** Si la base était vidée au démarrage, le `DataInitializer`
+remettrait les 3 mêmes livres : la liste paraîtrait identique. On ajoute donc un 4ᵉ livre que seul la
+persistance peut conserver.
+
+Dans PowerShell sur ton PC :
 
 ```powershell
 docker compose exec db psql -U demo -d demo-books -c "INSERT INTO book (id, title) VALUES (1000, 'Livre de test persistance');"
 ```
 
-> L'`id` est obligatoire : `@GeneratedValue` (stratégie par défaut) fait calculer l'id **par
-> Hibernate** via la séquence `book_seq`, la colonne n'a pas de valeur par défaut en base. On prend
-> 1000 pour ne pas croiser les ids qu'Hibernate générera. (Avec `GenerationType.IDENTITY`, c'est la
-> base qui générerait l'id : bon sujet de discussion avec les stagiaires.)
+| Élément | Rôle |
+|---|---|
+| `docker compose exec db` | Exécute une commande dans le conteneur `db` déjà démarré |
+| `psql -U demo -d demo-books` | Client Postgres, avec l'utilisateur et la base du `.env` |
+| `-c "INSERT ..."` | Exécute la requête et rend la main |
 
-Puis :
+**Pourquoi un `id` explicite ?** Dans l'entité `Book`, l'id est annoté `@Id @GeneratedValue` sans
+stratégie. Par défaut, c'est **Hibernate** qui calcule l'id, à partir d'une séquence (`book_seq`)
+qu'il interroge avant chaque insertion : la colonne `id` n'a pas de valeur par défaut en base. En SQL
+direct, on fournit donc l'id nous-mêmes. On prend `1000` pour rester loin des ids qu'Hibernate
+générera.
+
+> 🎓 **Pour les stagiaires** : avec `@GeneratedValue(strategy = GenerationType.IDENTITY)`, c'est la
+> **base** qui générerait l'id (colonne auto-incrémentée), et un `INSERT` sans id fonctionnerait.
+> Bon sujet de discussion : qui est responsable de générer les identifiants, l'ORM ou la base ?
+
+On arrête tout, **sans** `-v` cette fois, pour garder le volume :
 
 ```powershell
 docker compose down
 ```
 
+Puis on redémarre :
+
 ```powershell
 docker compose up -d
 ```
 
-`http://localhost/api/book` doit toujours afficher **4 livres** (dont l'id 1000). S'il n'en reste
-que 3 : `application.yml` est encore en `create` (fichier pas enregistré ? → `git status`).
-
-**Pourquoi `/api` arrive au bon endroit ?** Traefik donne par défaut la priorité à la règle la plus
-**longue**. `Host(...) && PathPrefix(/api)` est plus longue que `Host(...)` seule : les requêtes
-`/api/...` vont à l'API, tout le reste au front.
+**Résultat attendu** : `http://localhost/api/book` affiche **4 livres**, dont l'id 1000. Les
+conteneurs ont été supprimés et recréés, mais le volume `postgres-data` a conservé les données, et
+`ddl-auto: update` n'a rien effacé.
 
 ---
 
 ## 5.5 `docker-compose.prod.yml` — pour le VPS
+
+**Objectif** : décrire l'appli telle qu'elle tournera sur le serveur, branchée sur le Traefik de
+l'infra.
+
+Ce fichier sera copié par GitHub Actions dans `/opt/apps/demo-books/docker-compose.yml` sur le VPS
+(étape [06](06-github-actions.md)).
 
 ```yaml
 # Déployé dans /opt/apps/demo-books/docker-compose.yml par GitHub Actions.
@@ -417,7 +764,7 @@ services:
       - traefik.http.services.demo-books-front.loadbalancer.server.port=80
 
 networks:
-  backend: {}          # privé à cette appli (Compose le nomme demo-books_backend)
+  backend: {}          # privé à cette appli
   proxy:
     external: true     # créé à l'étape 4, partagé avec Traefik
 
@@ -425,42 +772,107 @@ volumes:
   postgres-data:
 ```
 
-Différences avec le compose local à faire remarquer :
-- `image:` au lieu de `build:` — **le VPS ne compile rien**, il télécharge ;
-- **aucun `ports:`**, même pas pour la DB ;
-- la DB est sur `backend` seulement : Traefik et les autres applis ne peuvent pas la joindre ;
-- les noms de routers sont préfixés `demo-books-` : ils doivent être **uniques sur tout le VPS** ;
-- `entrypoints=websecure` (HTTPS) au lieu de `web` ;
-- `restart: unless-stopped` : l'appli revient toute seule après un reboot du VPS.
+### Local vs prod : les différences à faire remarquer
 
-On ne le lance pas en local, mais on vérifie sa syntaxe (avec le `.env` local) :
+| Point | `docker-compose.yml` (local) | `docker-compose.prod.yml` (VPS) | Pourquoi |
+|---|---|---|---|
+| Images | `build: ./bend`, `build: ./fend` | `image: ${IMAGE_PREFIX}/...:${IMAGE_TAG}` | **Le VPS ne compile rien** : il télécharge les images construites par la CI. Le tag identifie précisément la version déployée |
+| Traefik | Inclus dans le fichier | Absent | En prod, on utilise le Traefik partagé de `/opt/infra` |
+| Ports publiés | Traefik (`80`, `8081`) et DB (`127.0.0.1:5432`) | **Aucun** | Tout passe par Traefik ; la DB n'est jamais exposée |
+| Réseaux | Réseau par défaut du projet | `backend` + `proxy` | Isolation de la DB (voir ci-dessous) |
+| Point d'entrée | `web` (HTTP) | `websecure` (HTTPS) | En prod, Traefik sert l'appli en HTTPS avec un certificat Let's Encrypt |
+| Règle `Host` | `localhost` | `${APP_DOMAIN}` | Le domaine vient du `.env` généré sur le VPS |
+| Noms de routers | `api`, `front` | `demo-books-api`, `demo-books-front` | Ils doivent être **uniques sur tout le VPS** |
+| Redémarrage | Non défini | `restart: unless-stopped` | L'appli revient toute seule après un reboot ou un crash |
+
+**Les réseaux `backend` et `proxy`**
+
+```
+       réseau proxy (partagé)               réseau backend (privé)
+  ┌───────────────────────────────┐     ┌───────────────────────┐
+  │  Traefik     front     api ───┼─────┼── api        db       │
+  └───────────────────────────────┘     └───────────────────────┘
+```
+
+- `proxy` est créé une fois pour toutes à l'étape [04](04-infra-traefik-portainer.md) (`external: true` :
+  Compose l'utilise mais ne le crée pas). Traefik y est branché : il peut joindre `front` et `api`.
+- `backend` est créé par ce compose et n'appartient qu'à cette appli. Seuls `api` et `db` y sont.
+- `db` n'est **que** sur `backend` : ni Traefik ni les autres applis du VPS ne peuvent la joindre.
+- `api` est sur les deux réseaux, d'où `traefik.docker.network=proxy` : ce label indique à Traefik par
+  quel réseau joindre le conteneur.
+
+**Pourquoi des noms de routers uniques ?** Traefik lit les labels de **tous** les conteneurs du VPS.
+Si deux applis déclaraient chacune un router `api`, leurs définitions entreraient en conflit. Le
+préfixe `demo-books-` garantit que chaque appli a ses propres routers et middlewares.
+
+**`restart: unless-stopped`** : Docker redémarre le conteneur s'il s'arrête ou si le serveur
+redémarre, sauf si on l'a arrêté volontairement (`docker compose stop`).
+
+### Vérifier la syntaxe du compose de prod
+
+**Objectif** : s'assurer que le fichier est valide avant qu'il parte sur le VPS. On ne le lance pas en
+local (il attend le réseau `proxy` et des images GHCR), mais Compose peut le valider en utilisant le
+`.env` local.
+
+Dans PowerShell sur ton PC :
 
 ```powershell
 docker compose -f docker-compose.prod.yml config --quiet
 ```
 
-Aucune sortie = fichier valide.
+| Élément | Rôle |
+|---|---|
+| `-f docker-compose.prod.yml` | Utilise ce fichier au lieu de `docker-compose.yml` |
+| `config` | Lit le fichier, remplace les variables et vérifie la structure |
+| `--quiet` | N'affiche rien si tout est valide (sans cette option, le fichier résolu serait affiché) |
+
+**Résultat attendu** : aucune sortie = fichier valide.
 
 ---
 
-## 🛠️ Dépannage
+## 5.6 Commiter et pousser l'étape
 
-| Symptôme | Cause | Solution |
-|---|---|---|
-| `docker compose ps` montre l'ancienne stack (port 4200, pas de traefik) | `docker-compose.yml` pas enregistré | Ctrl+S, puis `git status` doit lister le fichier en `M` |
-| Firefox : « aucun service sur le port 443 » | Firefox force le HTTPS | Taper `http://localhost` explicitement |
-| Liste des livres vide, `/api/book` renvoie du HTML | Pas de Traefik local, Nginx renvoie `index.html` | Vérifier que le service `traefik` tourne |
-| `INSERT` : `null value in column "id"` | L'id est généré par Hibernate, pas par la base | Donner un id explicite (`1000`) |
-| Les données disparaissent au redémarrage | `ddl-auto: create` | Passer à `update` et reconstruire (`--build`) |
+**Objectif** : enregistrer l'adaptation du projet dans Git et la publier sur GitHub.
+
+Dans PowerShell sur ton PC, à la racine du projet, ajoute les fichiers de cette étape :
+
+```powershell
+git add bend/Dockerfile bend/.dockerignore bend/src/main/resources/application.yml bend/src/main/java/be/bstorm/bend/controllers/BookController.java fend/Dockerfile fend/.dockerignore fend/nginx/nginx.conf .env.example .gitignore docker-compose.yml docker-compose.prod.yml
+```
+
+Vérifie ce qui va partir :
+
+```powershell
+git status
+```
+
+**Résultat attendu** : les fichiers ci-dessus apparaissent dans « Changes to be committed », et
+**`.env` n'apparaît nulle part**, ni dans les fichiers ajoutés ni dans les fichiers non suivis : le
+`.gitignore` fait son travail.
+
+```powershell
+git commit -m "Prépare le projet pour la prod : images optimisées, routage Traefik, compose prod"
+```
+
+```powershell
+git push
+```
+
+> La CI/CD n'existe pas encore (elle arrive à l'étape [06](06-github-actions.md)) : ce push ne
+> déclenche rien, il met simplement le code à jour sur GitHub.
 
 ---
 
 ## ✅ Checklist
 
+- [ ] `docker build` du backend OK, `whoami` affiche `spring`
+- [ ] `docker build` du front OK, `nginx -t` affiche `test is successful`
 - [ ] `docker compose up -d --build` fonctionne en local (4 services)
 - [ ] `http://localhost`, `http://localhost/api/book` et `http://localhost:8081` répondent
-- [ ] Le livre ajouté en SQL survit à `docker compose down` / `up -d`
+- [ ] Le livre ajouté en SQL (id 1000) est toujours là après `docker compose down` / `up -d`
 - [ ] `docker compose -f docker-compose.prod.yml config --quiet` ne dit rien
 - [ ] `.env` ignoré par Git, `.env.example` commité
 - [ ] `docker-compose.prod.yml` présent à la racine
-- [ ] Commit + push sur `main` (la CI/CD de l'étape 6 n'existe pas encore : rien ne se déclenche)
+- [ ] Commit + push sur `main`
+
+➡️ Étape suivante : [06 — GitHub Actions](06-github-actions.md)

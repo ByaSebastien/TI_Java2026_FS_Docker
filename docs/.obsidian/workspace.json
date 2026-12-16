@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "deploiement/01-domaine-dns.md",
+                "file": "deploiement/README.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "01-domaine-dns"
+              "title": "README"
             }
           }
         ]
@@ -99,7 +99,7 @@
             "state": {
               "type": "backlink",
               "state": {
-                "file": "deploiement/01-domaine-dns.md",
+                "file": "deploiement/README.md",
                 "collapseAll": false,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -118,7 +118,7 @@
             "state": {
               "type": "outgoing-link",
               "state": {
-                "file": "deploiement/01-domaine-dns.md",
+                "file": "deploiement/README.md",
                 "linksCollapsed": false,
                 "unlinkedCollapsed": true
               },
@@ -161,7 +161,7 @@
             "state": {
               "type": "outline",
               "state": {
-                "file": "deploiement/01-domaine-dns.md",
+                "file": "deploiement/README.md",
                 "followCursor": false,
                 "showSearch": false,
                 "searchQuery": ""
@@ -188,17 +188,24 @@
       "bases:Create new base": false
     }
   },
-  "active": "cc3e19ace4e8a9ea",
+  "active": "3dbb2df5ef016f88",
   "lastOpenFiles": [
-    "deploiement/README.md.tmp.43528.53909f8781d2",
-    "deploiement/README.md.tmp.43528.3eee33c0efec",
-    "deploiement/05-adapter-projet.md.tmp.43528.afd58d18f675",
-    "deploiement/05-adapter-projet.md.tmp.43528.5790c97aeffc",
-    "deploiement/05-adapter-projet.md.tmp.43528.c4c88b33f35d",
-    "deploiement/05-adapter-projet.md.tmp.43528.d12038dbc116",
-    "deploiement/05-adapter-projet.md.tmp.43528.239d2c8d9844",
-    "deploiement/README.md.tmp.43528.5c4d4724cdde",
-    "deploiement/README.md.tmp.43528.da7fb59f40a1",
+    "deploiement/05-adapter-projet.md.tmp.43528.9330104d1de4",
+    "deploiement/03-installer-docker.md.tmp.43528.7d848d524fd1",
+    "deploiement/03-installer-docker.md.tmp.43528.fe82d7141357",
+    "deploiement/06-github-actions.md.tmp.43528.195bbdd507ca",
+    "deploiement/02-securiser-vps.md.tmp.43528.b7e9e4b53d36",
+    "deploiement/07-deploiement-verifications.md.tmp.43528.fb5814c5c964",
+    "deploiement/04-infra-traefik-portainer.md.tmp.43528.7ddac70a1328",
+    "deploiement/04-infra-traefik-portainer.md.tmp.43528.457a0df594b5",
+    "deploiement/01-domaine-dns.md.tmp.43528.48ff984df979",
+    "deploiement/README.md.tmp.43528.8eb89d297fd2",
+    "deploiement/README.md.tmp.43528.3a68dc736763",
+    "deploiement/07-deploiement-verifications.md",
+    "deploiement/06-github-actions.md",
+    "deploiement/05-adapter-projet.md",
+    "deploiement/04-infra-traefik-portainer.md",
+    "deploiement/03-installer-docker.md",
     "deploiement/02-securiser-vps.md",
     "deploiement/01-domaine-dns.md"
   ]
