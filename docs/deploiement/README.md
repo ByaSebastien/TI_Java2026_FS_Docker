@@ -87,8 +87,8 @@ L'étape 5 peut être faite **dès maintenant**, sans VPS : elle se teste entiè
 | 3. Docker (testé : conteneurs, Internet, port 80 joignable) | ✅ |
 | 4. Traefik + Portainer (HTTPS OK, Portainer initialisé) | ✅ |
 | 5. Adapter le projet (testé en local avec Traefik, persistance OK) | ✅ commité et poussé |
-| 6. GitHub Actions + GHCR | ⏳ prochaine étape |
-| 7. Premier déploiement | ⏳ |
+| 6. GitHub Actions + GHCR (workflow vert, site en ligne sur `https://demo.byasebastien.be`) | ✅ |
+| 7. Vérifications, sauvegardes, scénario de démo | ⏳ prochaine étape |
 
 ---
 
