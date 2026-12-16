@@ -26,61 +26,31 @@ Choix « pro » de ce workflow :
 
 ## 6.1 Utilisateur `deploy` sur le VPS
 
-GitHub Actions ne reçoit **pas** ton compte `seb` (qui a `sudo`) mais un compte dédié :
-
-| | `seb` (toi) | `deploy` (GitHub Actions) |
-|---|---|---|
-| `sudo` | oui | **non** |
-| mot de passe | oui | **aucun** (clé uniquement) |
-| Docker | oui | oui (son seul rôle) |
-| écrit dans | partout via sudo | `/opt/apps/demo-books` |
-
-> ⚠️ Être dans le groupe `docker` revient presque à être root (on peut lancer un conteneur qui
-> monte `/`). Le compte reste sensible ; l'intérêt est de séparer les rôles et de pouvoir révoquer
-> GitHub sans toucher à ton accès.
-
-Connecté avec `ssh vps` :
-
 ```bash
 sudo adduser --disabled-password --gecos "" deploy
 sudo usermod -aG docker deploy
 sudo mkdir -p /opt/apps/demo-books
-sudo chown deploy:deploy /opt/apps/demo-books
+sudo chown -R deploy:deploy /opt/apps/demo-books
 ```
-
-Vérifie :
-
-```bash
-groups deploy
-ls -ld /opt/apps/demo-books
-sudo -u deploy docker ps
-```
-
-Attendu : `deploy : deploy users docker` (`users` est ajouté par défaut sur Debian 12), le dossier
-appartient à `deploy deploy`, et `docker ps` liste `traefik` et `portainer`.
 
 ## 6.2 Clé SSH dédiée au déploiement (sur ton PC)
 
-**Sans passphrase** (GitHub Actions ne peut pas en taper une) — c'est pour ça qu'elle est dédiée et
-séparée de ta clé perso :
+**Sans passphrase** (GitHub Actions ne peut pas en taper une) — c'est pour ça qu'elle est dédiée :
 
 ```powershell
-ssh-keygen -t ed25519 -C "github-actions-deploy" -f "$env:USERPROFILE/.ssh/deploy_demo"
+ssh-keygen -t ed25519 -C "github-actions-deploy" -f "$env:USERPROFILE/.ssh/deploy_demo" -N '""'
 ```
 
-Appuie **deux fois sur Entrée** quand la passphrase est demandée.
+> Si `-N '""'` pose problème dans ta version de PowerShell, lance la commande sans `-N`
+> et appuie deux fois sur Entrée quand la passphrase est demandée.
 
-Envoie la clé publique sur le VPS — **depuis PowerShell sur ton PC**, pas dans la session SSH :
+Envoie la clé publique sur le VPS :
 
 ```powershell
 scp "$env:USERPROFILE/.ssh/deploy_demo.pub" vps:/tmp/deploy_demo.pub
 ```
 
-Tu dois voir une ligne `deploy_demo.pub  100% ...`. On passe par `/tmp` car `seb` ne peut pas écrire
-chez `deploy`.
-
-Puis, connecté au VPS avec `ssh vps`, installe-la pour `deploy` (`install` crée/copie avec le bon
-propriétaire et les bons droits en une commande — SSH refuse une clé aux droits trop ouverts) :
+Puis, connecté au VPS avec `ssh vps`, installe-la pour `deploy` :
 
 ```bash
 sudo install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
@@ -88,65 +58,27 @@ sudo install -m 600 -o deploy -g deploy /tmp/deploy_demo.pub /home/deploy/.ssh/a
 rm /tmp/deploy_demo.pub
 ```
 
-> `install: impossible d'évaluer '/tmp/deploy_demo.pub'` → le `scp` n'a pas été fait (ou a été tapé
-> dans la session SSH au lieu de PowerShell sur le PC).
-
-Teste depuis ton PC :
+Teste :
 
 ```powershell
-ssh -i "$env:USERPROFILE/.ssh/deploy_demo" -o IdentitiesOnly=yes deploy@vps "whoami; docker ps --format '{{.Names}}'"
+ssh -i "$env:USERPROFILE/.ssh/deploy_demo" deploy@<ip-vps> "docker ps"
 ```
 
-- `deploy@vps` : l'alias `vps` fournit l'adresse, mais on remplace l'utilisateur ;
-- `IdentitiesOnly=yes` : n'essaie **que** cette clé (sinon SSH présente d'abord ta clé perso, refusée,
-  et avec `MaxAuthTries 3` on se fait vite bloquer).
-
-Attendu : `deploy`, puis `portainer` et `traefik`, sans aucun mot de passe.
-
-## 6.3 Empreinte du VPS et mot de passe PostgreSQL
-
-### Ligne `SSH_KNOWN_HOSTS`
-
-GitHub Actions doit vérifier qu'il parle **au bon serveur** (anti « man in the middle ») : c'est le
-« Are you sure you want to continue connecting (yes/no)? », mais répondu à l'avance.
-
-> ⚠️ `ssh-keyscan` de Windows (OpenSSH 9.5) échoue avec
-> `choose_kex: unsupported KEX method sntrup761x25519-sha512@openssh.com` : c'est un bug de l'outil
-> Windows, pas du serveur. On lit donc la clé **à la source, sur le VPS**.
-
-Connecté avec `ssh vps` :
-
-```bash
-echo "<ip-vps> $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
-```
-
-La ligne affichée (`<ip-vps> ssh-ed25519 AAAA...`) est la valeur de `SSH_KNOWN_HOSTS`.
-
-Contrôle croisé (optionnel) : l'empreinte vue par le serveur…
-
-```bash
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-… doit être la même que celle enregistrée par ton PC lors de ta première connexion :
+Récupère l'empreinte du serveur (pour que GitHub Actions vérifie qu'il parle au bon serveur) :
 
 ```powershell
-ssh-keygen -lF <ip-vps> -f "$env:USERPROFILE/.ssh/known_hosts"
+ssh-keyscan -t ed25519 <ip-vps>
 ```
 
-(même `SHA256:...` sur la ligne `ED25519`).
+Garde la ligne affichée (elle commence par l'IP) pour le secret `SSH_KNOWN_HOSTS`.
 
-### Mot de passe PostgreSQL de prod
+## 6.3 Mot de passe PostgreSQL de prod
 
-**Différent** du local, aléatoire, **alphanumérique** (les `$`, `'`, `"` posent des soucis dans les
-`.env`). Dans PowerShell sur ton PC, avec le générateur **cryptographique** (pas `Get-Random`) :
+Génère-le **alphanumérique** (évite les `$`, `'`, `"` qui posent des soucis dans les `.env`) :
 
 ```powershell
-$b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b) -replace '[+/=]', ''
+-join ((48..57) + (65..90) + (97..122) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
 ```
-
-Range-le dans ton gestionnaire de mots de passe. Il n'ira **que** dans le secret GitHub
-`POSTGRES_PASSWORD` — jamais dans le projet.
 
 ## 6.4 Environment et secrets GitHub
 
@@ -160,21 +92,12 @@ Dans cet environnement, ajoute :
 |---|---|
 | `SSH_HOST` | `<ip-vps>` |
 | `SSH_USER` | `deploy` |
-| `SSH_PRIVATE_KEY` | contenu **complet** de `deploy_demo` (sans `.pub`), y compris les lignes `-----BEGIN…` / `-----END…` |
-| `SSH_KNOWN_HOSTS` | la ligne `<ip-vps> ssh-ed25519 AAAA...` obtenue en 6.3 |
+| `SSH_PRIVATE_KEY` | contenu **complet** de `C:\Users\<toi>\.ssh\deploy_demo` (y compris les lignes `-----BEGIN…` / `-----END…`) |
+| `SSH_KNOWN_HOSTS` | la ligne obtenue avec `ssh-keyscan` |
 | `POSTGRES_USER` | ex. `demo` |
 | `POSTGRES_PASSWORD` | le mot de passe généré en 6.3 |
 
-Pour copier la clé privée sans la retaper :
-
-```powershell
-Get-Content "$env:USERPROFILE/.ssh/deploy_demo" -Raw | Set-Clipboard
-```
-
-puis Ctrl+V dans le champ GitHub. Une fois enregistrés, GitHub ne réaffiche **jamais** un secret :
-on peut seulement le remplacer.
-
-**Environment variables** (non secrètes, visibles dans les logs)
+**Environment variables** (non secrètes)
 
 | Nom | Valeur |
 |---|---|
@@ -183,7 +106,6 @@ on peut seulement le remplacer.
 
 > 💡 Option démo : dans l'environnement, coche **Required reviewers** et mets-toi. Chaque déploiement
 > attendra ton clic « Approve » dans l'onglet Actions. Très parlant pour les stagiaires.
-> (Gratuit sur un repo **public** ; sur un repo privé il faut un plan payant.)
 
 Vérifie aussi : **Settings → Actions → General → Workflow permissions** → laisse
 « Read repository contents and packages permissions » (le workflow demande lui-même `packages: write`).
@@ -219,21 +141,21 @@ jobs:
           - service: front
             context: ./fend
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v5
 
       # GHCR exige des noms en minuscules (ByaSebastien → byasebastien)
       - name: Nom de l'image
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/${{ matrix.service }}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           push: true
@@ -258,7 +180,7 @@ jobs:
       SSH_USER: ${{ secrets.SSH_USER }}
       APP_DIR: /opt/apps/demo-books
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v5
 
       - name: Configurer SSH
         env:
@@ -321,11 +243,8 @@ jobs:
           echo "❌ L'API ne répond pas après 2 minutes"; exit 1
 ```
 
-> Versions vérifiées en décembre 2026 (`checkout@v6`, `setup-buildx@v4`, `login@v4`,
-> `build-push@v7`) : vérifie qu'il n'existe pas une version majeure plus récente sur leur page
-> GitHub au moment où tu mets en place.
->
-> ⚠️ YAML : l'indentation compte, **espaces uniquement**, jamais de tabulations.
+> Les numéros de version des actions (`@v5`, `@v3`, `@v6`) : vérifie qu'il n'existe pas une
+> version majeure plus récente sur leur page GitHub au moment où tu mets en place.
 
 ### Ce que fait chaque partie (pour expliquer aux stagiaires)
 
@@ -355,24 +274,7 @@ git commit -m "ci: build et déploiement automatique"
 git push
 ```
 
-**Ce push déclenche le premier vrai déploiement.** Suis-le dans l'onglet **Actions** du repo :
-
-- `Build api` et `Build front` en parallèle (3–5 min la première fois, sans cache) ;
-- puis `Deploy production` (si la validation manuelle est activée : **Review deployments** →
-  **Approve and deploy**) ;
-- au premier accès à `demo.<domaine>`, Traefik demande le certificat à Let's Encrypt : les premières
-  tentatives du `curl` peuvent échouer quelques secondes, il réessaie pendant 2 minutes.
-
-Tout vert → ouvre `https://demo.<domaine>`. 🎉
-
-Vérification depuis l'extérieur (Git Bash, WSL ou le VPS) :
-
-```bash
-curl -s https://demo.<domaine>/api/book          # JSON des livres
-curl -sI http://demo.<domaine>/ | head -2        # 308 Permanent Redirect vers https
-```
-
-Le certificat est émis par **Let's Encrypt** et valable 90 jours, renouvelé automatiquement par Traefik.
+Suis l'exécution dans l'onglet **Actions** du repo.
 
 ## ✅ Checklist
 
