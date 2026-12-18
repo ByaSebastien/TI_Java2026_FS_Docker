@@ -82,6 +82,7 @@ jobs:
           POSTGRES_DB: ${{ vars.POSTGRES_DB }}
           POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           {
             echo "APP_DOMAIN=${APP_DOMAIN}"
@@ -90,6 +91,7 @@ jobs:
             echo "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}"
             echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY,,}"
             echo "IMAGE_TAG=${GITHUB_SHA}"
+            echo "GEMINI_API_KEY"=${GEMINI_API_KEY}
           } > .env.prod
 
       - name: Copier les fichiers sur le VPS

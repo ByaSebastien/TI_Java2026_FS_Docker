@@ -15,4 +15,8 @@ export class BookService {
   getBooks() {
     return this._http.get<BookModel[]>('/api/book');
   }
+
+  getRecipe(url: string) {
+    return this._http.post('/api/recipe/extract',{url: url});
+  }
 }
